@@ -9,6 +9,10 @@ all three come out of a single router guard. This extension rewrites the three l
 that make those calls, so the app loads normally instead of bouncing you to
 `/unsupported-country`, `/unavailable` or `/unsupported-browser`.
 
+It also fixes **video uploads failing with 403** when you're signed in to several
+Google accounts and use Flow as one that isn't the default (a `/u/1/`, `/u/2/`, …
+address). See [Multi-account uploads](#multi-account-uploads).
+
 ## Why you might want it
 
 - **The app loads.** No redirect to any of the three dead ends, so you get the real UI.
@@ -51,31 +55,63 @@ bypasses still apply, and Flow keeps working the way it did without the extensio
 
 ## How it works
 
-Three substitutions in Flow's main bundle, all inside the same router guard:
+Four substitutions in Flow's main bundle, all inside the same router guard:
 
 ```js
-// 1. region gate
-if(!r.Pa())return new oq(_.hF(g,"/unsupported-country"))   // before
-if(false)  return new oq(_.hF(g,"/unsupported-country"))   // after
+// 1. failed status call -> `return!0` is the guard's own "allow" value
+if(!t.isSuccess())return new sp(_.oD(g,"/unavailable"))   // before
+if(!t.isSuccess())return!0                                // after
 
-// 2. account/status gate — `return!0` is the guard's own "allow" value
-case 4:case 5:case 6:case 8:return new oq(_.hF(g,"/unavailable"))   // before
+// 2. region gate
+if(!t.Wa())return new sp(_.oD(g,"/unsupported-country"))   // before
+if(false)  return new sp(_.oD(g,"/unsupported-country"))   // after
+
+// 3. account/status gate
+case 4:case 5:case 6:case 8:return new sp(_.oD(g,"/unavailable"))   // before
 case 4:case 5:case 6:case 8:return!0                               // after
 
-// 3. user-agent gate
-if(_.Ls(h))return new oq(g.ma(["/unsupported-browser"],...))   // before
-if(false)  return new oq(g.ma(["/unsupported-browser"],...))   // after
+// 4. user-agent gate
+if(_.lAa(h))return new sp(g.rC(["/unsupported-browser"],...))   // before
+if(false)   return new sp(g.rC(["/unsupported-browser"],...))   // after
 ```
 
 The minified names above are from one particular build and are not matched on — Google
-renames them constantly (`l.Pa` became `r.Pa` within three days). Each pattern is
-anchored on the route string instead, tolerates the line wrapping the minifier inserts
-at arbitrary token boundaries, and has to match exactly once or it's skipped.
+renames them constantly (`l.Pa` → `r.Pa` → `t.Wa` so far). Each pattern is anchored on
+the route string instead, and tolerates the line wrapping the minifier inserts at
+arbitrary token boundaries.
 
-What that does *not* survive is Google restructuring the guard: changing the shape of a
-condition, renaming the route strings, or moving a check server-side. Then the pattern
-misses, the console says which one, and you're back to the page you'd get without the
-extension.
+A pattern replaces **every** site it matches, and is used when it matches between 1 and
+5 times. Substitutions 1 and 3 above are the same pattern, matching two sites. That
+matters: it used to require exactly one match, and a December build added the
+`if(!t.isSuccess())` redirect, which made that pattern match twice and get skipped —
+so Flow started redirecting to `/unavailable` again.
+
+What this does *not* survive is Google renaming the route strings themselves, or
+reshaping a condition past what the pattern allows. Then the pattern misses, the
+console says which one, and you're back to the page you'd get without the extension.
+
+## Multi-account uploads
+
+With several Google accounts signed in, Flow runs as one of them under `/u/N/`, and
+its normal requests carry that prefix. Its upload request
+(`POST /upload/v1/flow/upload/video/<project>`) doesn't: it names no account, so the
+upload server uses your default account (`/u/0/`), which doesn't own the project:
+
+```
+403 Forbidden — User does not have access to project <project id>
+```
+
+Clearing cookies only appears to fix it because the account you sign back in with
+becomes account 0.
+
+The extension hooks `XMLHttpRequest` and `fetch` before Flow's code runs, and adds the
+account from the page address to every same-origin `/upload/` request, as both
+`?authuser=N` and an `X-Goog-AuthUser: N` header. It doesn't patch the bundle, so
+Google renaming minified code doesn't affect it. On a `/u/N/` page the console shows:
+
+```
+[google-flow-fix] uploads will use account N
+```
 
 ## Build from source
 

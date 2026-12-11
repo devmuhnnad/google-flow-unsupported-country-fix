@@ -24,3 +24,7 @@ web-ext.config.ts
 *.njsproj
 *.sln
 *.sw?
+
+# Bundles saved from devtools while checking a new Google build
+new-script.js
+*-script.js

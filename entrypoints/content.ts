@@ -22,43 +22,64 @@ const MAIN_CHUNK = /\/m=_b$/;
 const APP_GLOBAL = 'default_AiSandboxAngularFrontend';
 
 /**
- * All three redirects live in one router guard. Each entry must match exactly
- * once or it is skipped, and each is anchored on the route string rather than
- * on the minified identifiers around it, which Google's minifier renames on
- * most deploys (`l.Pa` became `r.Pa` within three days).
+ * All three redirects live in one router guard. Each is anchored on the route
+ * string rather than on the minified identifiers around it, which Google's
+ * minifier renames on most deploys (`l.Pa` -> `r.Pa` -> `t.Wa` so far).
+ *
+ * Every match of a pattern is replaced, and a pattern is used when it matches
+ * between 1 and MAX_SITES times. It used to require exactly one match, which
+ * is what broke v1.1.0: a December build added a second `/unavailable`
+ * redirect (`if(!t.isSuccess())`, for when the status call fails) and the
+ * pattern started matching twice, so it was skipped and both were left in
+ * place. Route redirects get added and removed; the count is not a constant.
+ * The cap is only there to stop a pattern that has gone wrong from rewriting
+ * the bundle wholesale.
  *
  * The `\s*` between every token is not cosmetic: the minifier wraps lines at
- * roughly 580 characters, at whichever token boundary it happens to reach, and
- * one build put a newline inside a call of exactly this shape -
+ * whichever token boundary it reaches near its line limit, and one build put a
+ * newline inside a call of exactly this shape -
  * `return new Iq(_.UG(f,\n"/age-restricted"))`. Without them, a wrap landing in
- * a matched span would silently cost us that bypass.
+ * a matched span would silently cost us that bypass. They also let these
+ * patterns run against a pretty-printed copy of the bundle, which is what you
+ * get out of devtools when checking a new build by hand.
  *
  * The guard's own contract is: return `true` to let the navigation through, or
  * return a redirect object to send the user somewhere else.
  */
+/** A pattern matching more sites than this is treated as broken, not as a find. */
+const MAX_SITES = 5;
+
 const PATCHES: Array<{ name: string; find: RegExp; replace: string }> = [
   {
-    // if(!r.Pa())return new oq(_.hF(g,"/unsupported-country"))  ->  if(false)...
+    // if(!t.Wa())return new sp(_.oD(g,"/unsupported-country"))  ->  if(false)...
     name: 'unsupported-country',
-    find: /if\(\s*!\s*[\w$]+\s*\.\s*[\w$]+\s*\(\s*\)\s*\)\s*(?=return\s+new\s+[\w$]+\(\s*_\s*\.\s*[\w$]+\(\s*[\w$]+\s*,\s*"\/unsupported-country"\s*\))/,
+    find: /if\s*\(\s*!\s*[\w$]+\s*\.\s*[\w$]+\s*\(\s*\)\s*\)\s*(?=return\s+new\s+[\w$]+\(\s*_\s*\.\s*[\w$]+\(\s*[\w$]+\s*,\s*"\/unsupported-country"\s*\))/g,
     replace: 'if(false)',
   },
   {
-    // case 4:case 5:case 6:case 8:return new oq(_.hF(g,"/unavailable"))
-    //                          -> case 4:case 5:case 6:case 8:return!0
-    // The whole return goes, rather than a condition, because this one is a
-    // switch case. `return!0` is the guard's "allow" value and stays valid
-    // wherever the original return was - `break` would not.
+    // Two sites as of the December build, and the whole return goes at both:
+    //
+    //   if(!t.isSuccess())return new sp(_.oD(g,"/unavailable"))  ->  ...return!0
+    //   case 4:case 5:case 6:case 8:return new sp(...)           ->  ...return!0
+    //
+    // `return!0` is the guard's "allow" value and stays valid wherever the
+    // original return was, which a condition rewrite or a `break` would not:
+    // the first site is an early return and the second is a switch case.
+    //
+    // It also matters that this one returns instead of falling through. When
+    // the status call has failed, `t`'s other accessors are not meaningful -
+    // the next line asks `t.Ta()` for age-restriction and would send us to
+    // /age-restricted on a `undefined` answer. Returning here skips that.
     name: 'unavailable',
-    find: /return\s+new\s+[\w$]+\(\s*_\s*\.\s*[\w$]+\(\s*[\w$]+\s*,\s*"\/unavailable"\s*\)\s*\)/,
+    find: /return\s+new\s+[\w$]+\(\s*_\s*\.\s*[\w$]+\(\s*[\w$]+\s*,\s*"\/unavailable"\s*\)\s*\)/g,
     replace: 'return!0',
   },
   {
-    // if(_.Ls(h))return new oq(g.ma(["/unsupported-browser"],...))  ->  if(false)...
+    // if(_.lAa(h))return new sp(g.rC(["/unsupported-browser"],...))  ->  if(false)...
     // `h` is navigator.userAgent. Neutralising the test, instead of returning
     // early, leaves the rest of the guard running as usual.
     name: 'unsupported-browser',
-    find: /if\(\s*(?:_\s*\.\s*)?[\w$]+\(\s*[\w$]+\s*\)\s*\)\s*(?=return\s+new\s+[\w$]+\(\s*[\w$]+\s*\.\s*[\w$]+\(\s*\[\s*"\/unsupported-browser"\s*\])/,
+    find: /if\s*\(\s*(?:_\s*\.\s*)?[\w$]+\(\s*[\w$]+\s*\)\s*\)\s*(?=return\s+new\s+[\w$]+\(\s*[\w$]+\s*\.\s*[\w$]+\(\s*\[\s*"\/unsupported-browser"\s*\])/g,
     replace: 'if(false)',
   },
 ];
@@ -73,6 +94,12 @@ export default defineContentScript({
   // MAIN: the patched bundle has to run in the page's own realm.
   world: 'MAIN',
   main() {
+    try {
+      patchUploadAccount();
+    } catch (error) {
+      console.error(TAG, 'could not install the upload account fix:', error);
+    }
+
     const observer = new MutationObserver((records) => {
       for (const record of records) {
         for (const node of record.addedNodes) {
@@ -91,6 +118,80 @@ export default defineContentScript({
     document.addEventListener('DOMContentLoaded', () => observer.disconnect(), { once: true });
   },
 });
+
+// --- UPLOAD ACCOUNT --------------------------------------------------------
+// With several Google accounts signed in, Flow runs as one of them under
+// /u/N/ and its RPCs carry that prefix. Its media uploads
+// (POST /upload/v1/flow/upload/video/<project>) do not: they carry no /u/N
+// and no authuser, so the upload server authenticates them as account 0 and
+// answers 403 "User does not have access to project ...". We put the account
+// back on every same-origin /upload/ request, as both the `authuser` query
+// parameter and the X-Goog-AuthUser header. The requests are same-origin,
+// so the extra header needs no CORS preflight.
+//
+// This hooks XMLHttpRequest and fetch rather than patching the bundle, so it
+// survives minifier renames. It is installed at document_start, before the
+// bundle runs, so the bundle only ever sees the hooked versions.
+
+/** The signed-in account index from the page URL (/u/4/project/... -> "4"). */
+function currentAuthUser(): string | null {
+  return /^\/u\/(\d+)(?:\/|$)/.exec(location.pathname)?.[1] ?? null;
+}
+
+/** A same-origin upload URL with `authuser` added, or null if it isn't one. */
+function uploadUrl(raw: string | URL): URL | null {
+  let url: URL;
+  try {
+    url = new URL(raw, location.href);
+  } catch {
+    return null;
+  }
+  if (url.origin !== location.origin || !url.pathname.startsWith('/upload/')) return null;
+  const authUser = currentAuthUser();
+  if (authUser !== null && !url.searchParams.has('authuser')) url.searchParams.set('authuser', authUser);
+  return url;
+}
+
+function patchUploadAccount() {
+  const isUpload = new WeakSet<XMLHttpRequest>();
+  const { open, send } = XMLHttpRequest.prototype;
+
+  XMLHttpRequest.prototype.open = function (this: XMLHttpRequest, method: string, url: string | URL, ...rest: unknown[]) {
+    const upload = uploadUrl(url);
+    if (upload) isUpload.add(this);
+    else isUpload.delete(this);
+    return (open as (...args: unknown[]) => void).call(this, method, upload ? upload.href : url, ...rest);
+  } as typeof XMLHttpRequest.prototype.open;
+
+  XMLHttpRequest.prototype.send = function (this: XMLHttpRequest, body?: Document | XMLHttpRequestBodyInit | null) {
+    const authUser = currentAuthUser();
+    if (isUpload.has(this) && authUser !== null) {
+      try {
+        this.setRequestHeader('X-Goog-AuthUser', authUser);
+      } catch {
+        // Already sent or not opened: leave it to the page's own error path.
+      }
+    }
+    return send.call(this, body);
+  };
+
+  const originalFetch = window.fetch;
+  window.fetch = function (this: unknown, input: RequestInfo | URL, init?: RequestInit) {
+    // Flow's uploader uses XHR; this covers plain-URL fetches in case that
+    // changes. Request objects pass through untouched (their bodies are
+    // one-shot streams, and rebuilding one is not worth the risk).
+    const authUser = currentAuthUser();
+    const upload = input instanceof Request ? null : uploadUrl(input);
+    if (!upload || authUser === null) return originalFetch.call(this, input, init);
+    const headers = new Headers(init?.headers);
+    headers.set('X-Goog-AuthUser', authUser);
+    return originalFetch.call(this, upload.href, { ...init, headers });
+  } as typeof window.fetch;
+
+  if (currentAuthUser() !== null) console.info(TAG, 'uploads will use account', currentAuthUser());
+}
+
+// ---------------------------------------------------------------------------
 
 function isAppBundle(node: Node): node is HTMLScriptElement {
   if (!(node instanceof HTMLScriptElement) || !node.src) return false;
@@ -143,9 +244,9 @@ function applyPatches(source: string) {
 
   for (const { name, find, replace } of PATCHES) {
     const hits = countMatches(code, find);
-    if (hits === 1) {
+    if (hits >= 1 && hits <= MAX_SITES) {
       code = code.replace(find, replace);
-      applied.push(name);
+      applied.push(hits === 1 ? name : `${name} x${hits}`);
     } else {
       missed.push(`${name} (${hits} matches)`);
     }
